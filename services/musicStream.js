@@ -1,17 +1,17 @@
 const customTracks = require("../customTracks.json");
 
-// Monochrome / Tidal Lossless public API instances (menggunakan path /search/?s= dan /track/?id=)
 const MONOCHROME_INSTANCES = [
   "https://tracks.monochrome.tf",
   "https://triton.squid.wtf",
   "https://hifi-one.spotisaver.net"
 ];
 
-// Audius Open Music Nodes (100% CDN terbuka, durasi penuh, tanpa geo/IP lock)
-const AUDIUS_NODES = [
-  "https://discoveryprovider.audius.co",
-  "https://dn1.monophonic.digital"
-];
+const BROWSER_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Accept": "application/json, text/plain, */*",
+  "Origin": "https://monochrome.tf",
+  "Referer": "https://monochrome.tf/"
+};
 
 function findCustomTrack(id, trackTitle, artistName) {
   if (customTracks[id]) return customTracks[id];
@@ -32,7 +32,7 @@ async function fetchMonochromeLossless(query, debugLog) {
     try {
       const sRes = await fetch(
         `${host}/search/?s=${encodeURIComponent(query)}`,
-        { signal: AbortSignal.timeout(3500) }
+        { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(4000) }
       );
       if (!sRes.ok) {
         debugLog.push(`${host} search HTTP ${sRes.status}`);
@@ -49,7 +49,7 @@ async function fetchMonochromeLossless(query, debugLog) {
 
       const tRes = await fetch(
         `${host}/track/?id=${top.id}&quality=LOSSLESS`,
-        { signal: AbortSignal.timeout(4000) }
+        { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(4500) }
       );
       if (!tRes.ok) {
         debugLog.push(`${host} track HTTP ${tRes.status}`);
@@ -73,53 +73,89 @@ async function fetchMonochromeLossless(query, debugLog) {
           title: `${top.title || query}`
         };
       }
-      debugLog.push(`${host} manifest/no direct URL`);
+      debugLog.push(`${host} no direct URL`);
     } catch (e) {
-      debugLog.push(`${host} err: ${e.message}`);
+      debugLog.push(`${host} err: ${e.cause?.code || e.message}`);
     }
   }
   return null;
 }
 
-async function fetchAudiusFullTrack(query, debugLog) {
-  for (const node of AUDIUS_NODES) {
-    try {
-      const res = await fetch(
-        `${node}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=3&app_name=OrionStars`,
-        { signal: AbortSignal.timeout(4000) }
-      );
-      if (!res.ok) {
-        debugLog.push(`${node} HTTP ${res.status}`);
-        continue;
+// Pencari full-track lengkap (semua lagu Indonesia & Barat) via InnerTube Android Client
+async function fetchInnerTubeAudio(query, debugLog) {
+  try {
+    const searchRes = await fetch(
+      "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: "WEB",
+              clientVersion: "2.20241126.01.00"
+            }
+          },
+          query: `${query} official audio`
+        }),
+        signal: AbortSignal.timeout(4000)
       }
+    );
 
-      const json = await res.json();
-      const track = json?.data?.[0];
-      if (!track?.id) {
-        debugLog.push(`${node} empty results`);
-        continue;
-      }
+    const searchData = await searchRes.json();
+    const rawText = JSON.stringify(searchData);
+    const match = rawText.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+    const videoId = match?.[1];
 
-      // Endpoint stream resmi Audius (mengembalikan HTTP 302 ke MP3 320kbps full track terbuka)
-      const streamEndpoint = `${node}/v1/tracks/${track.id}/stream?app_name=OrionStars`;
-      const headRes = await fetch(streamEndpoint, {
-        method: "HEAD",
-        redirect: "follow",
-        signal: AbortSignal.timeout(3500)
-      });
-
-      const finalAudioUrl = headRes.url && headRes.url.startsWith("http") ? headRes.url : streamEndpoint;
-      return {
-        url: finalAudioUrl,
-        format: "mp3",
-        mimeType: "audio/mpeg",
-        audioQuality: "High Quality 320kbps",
-        name: "OrionStars Full Stream • 320kbps",
-        title: `${track.title || query}`
-      };
-    } catch (e) {
-      debugLog.push(`${node} err: ${e.message}`);
+    if (!videoId) {
+      debugLog.push("InnerTube: videoId not found");
+      return null;
     }
+
+    // Ambil direct audio stream pakai client ANDROID_VR / IOS (tidak dikunci IP seperti WEB)
+    const playerRes = await fetch(
+      "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: "IOS",
+              clientVersion: "19.29.1",
+              deviceModel: "iPhone16,2",
+              osVersion: "17.5.1.21F90"
+            }
+          },
+          videoId
+        }),
+        signal: AbortSignal.timeout(4500)
+      }
+    );
+
+    const playerData = await playerRes.json();
+    const formats = playerData?.streamingData?.adaptiveFormats || [];
+    const audioOnly = formats
+      .filter((f) => f.mimeType && f.mimeType.startsWith("audio/mp4") && f.url)
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+    if (audioOnly[0]?.url) {
+      return {
+        url: audioOnly[0].url,
+        format: "m4a",
+        mimeType: "audio/mp4",
+        audioQuality: "High Quality AAC",
+        name: "OrionStars Full Audio",
+        title: query
+      };
+    }
+
+    debugLog.push(`InnerTube player status: ${playerData?.playabilityStatus?.status || "no url"}`);
+  } catch (e) {
+    debugLog.push(`InnerTube err: ${e.message}`);
   }
   return null;
 }
@@ -141,8 +177,6 @@ async function getStream(type, id, debug = false) {
         artistName = dzData.artist?.name || "";
         searchQuery = `${trackTitle} ${artistName}`.trim();
         debugLog.push(`Deezer meta OK: ${searchQuery}`);
-      } else {
-        debugLog.push(`Deezer meta empty for ${trackId}`);
       }
     } catch (e) {
       debugLog.push(`Deezer err: ${e.message}`);
@@ -164,16 +198,16 @@ async function getStream(type, id, debug = false) {
     });
   }
 
-  // 2. Monochrome / Tidal Lossless API
+  // 2. Monochrome / Tidal Lossless API (dengan browser headers)
   if (streams.length === 0) {
     const lossless = await fetchMonochromeLossless(searchQuery, debugLog);
     if (lossless) streams.push(lossless);
   }
 
-  // 3. Audius Open CDN Full-Track 320kbps
+  // 3. InnerTube iOS Full-Track AAC (semua lagu lokal & internasional, tanpa IP-lock)
   if (streams.length === 0) {
-    const audius = await fetchAudiusFullTrack(searchQuery, debugLog);
-    if (audius) streams.push(audius);
+    const fullTrack = await fetchInnerTubeAudio(searchQuery, debugLog);
+    if (fullTrack) streams.push(fullTrack);
   }
 
   if (debug) {
