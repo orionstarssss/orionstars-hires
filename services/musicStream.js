@@ -1,13 +1,16 @@
 const customTracks = require("../customTracks.json");
 
-const LOSSLESS_GATEWAYS = [
-  "https://tracks.monochrome.tf/api",
-  "https://dab.yeet.su/api"
+// Monochrome / Tidal Lossless public API instances (menggunakan path /search/?s= dan /track/?id=)
+const MONOCHROME_INSTANCES = [
+  "https://tracks.monochrome.tf",
+  "https://triton.squid.wtf",
+  "https://hifi-one.spotisaver.net"
 ];
 
-const FULL_AUDIO_APIS = [
-  "https://saavn.dev/api",
-  "https://jiosaavn-api-privatecvc2.vercel.app"
+// Audius Open Music Nodes (100% CDN terbuka, durasi penuh, tanpa geo/IP lock)
+const AUDIUS_NODES = [
+  "https://discoveryprovider.audius.co",
+  "https://dn1.monophonic.digital"
 ];
 
 function findCustomTrack(id, trackTitle, artistName) {
@@ -24,89 +27,108 @@ function findCustomTrack(id, trackTitle, artistName) {
   return null;
 }
 
-async function fetchLosslessStream(query, isrc) {
-  for (const baseUrl of LOSSLESS_GATEWAYS) {
+async function fetchMonochromeLossless(query, debugLog) {
+  for (const host of MONOCHROME_INSTANCES) {
     try {
-      const searchParam = isrc || query;
-      const searchRes = await fetch(
-        `${baseUrl}/search?q=${encodeURIComponent(searchParam)}&type=track`,
+      const sRes = await fetch(
+        `${host}/search/?s=${encodeURIComponent(query)}`,
         { signal: AbortSignal.timeout(3500) }
       );
-      if (!searchRes.ok) continue;
+      if (!sRes.ok) {
+        debugLog.push(`${host} search HTTP ${sRes.status}`);
+        continue;
+      }
 
-      const searchData = await searchRes.json();
-      const tracks = searchData?.tracks?.items || searchData?.data || searchData?.results || [];
-      const bestMatch = tracks[0];
-      if (!bestMatch || !bestMatch.id) continue;
+      const sJson = await sRes.json();
+      const items = sJson?.data?.items || sJson?.items || sJson?.tracks || [];
+      const top = items[0];
+      if (!top?.id) {
+        debugLog.push(`${host} no track id`);
+        continue;
+      }
 
-      const streamRes = await fetch(
-        `${baseUrl}/stream?trackId=${bestMatch.id}&quality=27`,
+      const tRes = await fetch(
+        `${host}/track/?id=${top.id}&quality=LOSSLESS`,
         { signal: AbortSignal.timeout(4000) }
       );
-      if (!streamRes.ok) continue;
+      if (!tRes.ok) {
+        debugLog.push(`${host} track HTTP ${tRes.status}`);
+        continue;
+      }
 
-      const streamData = await streamRes.json();
-      const streamUrl = streamData?.url || streamData?.streamUrl || streamData?.data?.url;
+      const tJson = await tRes.json();
+      const directUrl =
+        tJson?.data?.OriginalTrackUrl ||
+        tJson?.OriginalTrackUrl ||
+        tJson?.data?.url ||
+        tJson?.url;
 
-      if (streamUrl) {
+      if (directUrl && directUrl.startsWith("http")) {
         return {
-          url: streamUrl,
+          url: directUrl,
           format: "flac",
           mimeType: "audio/flac",
           audioQuality: "Hi-Res Lossless",
-          name: "FLAC 24-bit • 192kHz",
-          title: `${bestMatch.title} - ${bestMatch.performer?.name || bestMatch.artist?.name || ""}`
+          name: "FLAC Lossless",
+          title: `${top.title || query}`
         };
       }
+      debugLog.push(`${host} manifest/no direct URL`);
     } catch (e) {
-      continue;
+      debugLog.push(`${host} err: ${e.message}`);
     }
   }
   return null;
 }
 
-async function fetchFullTrackCDN(searchQuery) {
-  for (const apiBase of FULL_AUDIO_APIS) {
+async function fetchAudiusFullTrack(query, debugLog) {
+  for (const node of AUDIUS_NODES) {
     try {
       const res = await fetch(
-        `${apiBase}/search/songs?query=${encodeURIComponent(searchQuery)}&limit=5`,
+        `${node}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=3&app_name=OrionStars`,
         { signal: AbortSignal.timeout(4000) }
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        debugLog.push(`${node} HTTP ${res.status}`);
+        continue;
+      }
 
       const json = await res.json();
-      const results = json?.data?.results || json?.results || [];
-      const topSong = results[0];
-      if (!topSong) continue;
-
-      const downloads = topSong.downloadUrl || [];
-      const bestFile =
-        downloads.find((d) => d.quality === "320kbps") ||
-        downloads[downloads.length - 1];
-
-      const audioUrl = bestFile?.url || bestFile?.link;
-      if (audioUrl) {
-        return {
-          url: audioUrl,
-          format: "m4a",
-          mimeType: "audio/mp4",
-          audioQuality: "High Quality 320kbps",
-          name: "OrionStars 320kbps AAC",
-          title: `${topSong.name || searchQuery}`
-        };
+      const track = json?.data?.[0];
+      if (!track?.id) {
+        debugLog.push(`${node} empty results`);
+        continue;
       }
+
+      // Endpoint stream resmi Audius (mengembalikan HTTP 302 ke MP3 320kbps full track terbuka)
+      const streamEndpoint = `${node}/v1/tracks/${track.id}/stream?app_name=OrionStars`;
+      const headRes = await fetch(streamEndpoint, {
+        method: "HEAD",
+        redirect: "follow",
+        signal: AbortSignal.timeout(3500)
+      });
+
+      const finalAudioUrl = headRes.url && headRes.url.startsWith("http") ? headRes.url : streamEndpoint;
+      return {
+        url: finalAudioUrl,
+        format: "mp3",
+        mimeType: "audio/mpeg",
+        audioQuality: "High Quality 320kbps",
+        name: "OrionStars Full Stream • 320kbps",
+        title: `${track.title || query}`
+      };
     } catch (e) {
-      continue;
+      debugLog.push(`${node} err: ${e.message}`);
     }
   }
   return null;
 }
 
-async function getStream(type, id) {
+async function getStream(type, id, debug = false) {
   const streams = [];
+  const debugLog = [];
   let trackTitle = "";
   let artistName = "";
-  let isrc = "";
   let searchQuery = id.replace(/^(dz_|dz:|track_|pm_|os_|qb_)/, "");
 
   if (id.startsWith("dz_") || id.startsWith("dz:")) {
@@ -117,14 +139,19 @@ async function getStream(type, id) {
       if (dzData && dzData.title) {
         trackTitle = dzData.title;
         artistName = dzData.artist?.name || "";
-        isrc = dzData.isrc || "";
         searchQuery = `${trackTitle} ${artistName}`.trim();
+        debugLog.push(`Deezer meta OK: ${searchQuery}`);
+      } else {
+        debugLog.push(`Deezer meta empty for ${trackId}`);
       }
-    } catch (e) {}
+    } catch (e) {
+      debugLog.push(`Deezer err: ${e.message}`);
+    }
   } else {
     trackTitle = searchQuery;
   }
 
+  // 1. Custom FLAC pribadi dari customTracks.json
   const custom = findCustomTrack(id, trackTitle, artistName);
   if (custom) {
     streams.push({
@@ -137,18 +164,21 @@ async function getStream(type, id) {
     });
   }
 
-  const lossless = await fetchLosslessStream(searchQuery, isrc);
-  if (lossless && lossless.url) {
-    streams.push(lossless);
-  }
-
+  // 2. Monochrome / Tidal Lossless API
   if (streams.length === 0) {
-    const fullTrack = await fetchFullTrackCDN(searchQuery);
-    if (fullTrack && fullTrack.url) {
-      streams.push(fullTrack);
-    }
+    const lossless = await fetchMonochromeLossless(searchQuery, debugLog);
+    if (lossless) streams.push(lossless);
   }
 
+  // 3. Audius Open CDN Full-Track 320kbps
+  if (streams.length === 0) {
+    const audius = await fetchAudiusFullTrack(searchQuery, debugLog);
+    if (audius) streams.push(audius);
+  }
+
+  if (debug) {
+    return { streams, debugLog, searchQuery };
+  }
   return streams;
 }
 
