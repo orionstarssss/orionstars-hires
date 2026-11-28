@@ -1,18 +1,5 @@
 const customTracks = require("../customTracks.json");
 
-const MONOCHROME_INSTANCES = [
-  "https://tracks.monochrome.tf",
-  "https://triton.squid.wtf",
-  "https://hifi-one.spotisaver.net"
-];
-
-const BROWSER_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Accept": "application/json, text/plain, */*",
-  "Origin": "https://monochrome.tf",
-  "Referer": "https://monochrome.tf/"
-};
-
 function findCustomTrack(id, trackTitle, artistName) {
   if (customTracks[id]) return customTracks[id];
   const cleanTitle = (trackTitle || "").toLowerCase().trim();
@@ -27,135 +14,128 @@ function findCustomTrack(id, trackTitle, artistName) {
   return null;
 }
 
-async function fetchMonochromeLossless(query, debugLog) {
-  for (const host of MONOCHROME_INSTANCES) {
-    try {
-      const sRes = await fetch(
-        `${host}/search/?s=${encodeURIComponent(query)}`,
-        { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(4000) }
-      );
-      if (!sRes.ok) {
-        debugLog.push(`${host} search HTTP ${sRes.status}`);
-        continue;
-      }
+// 1. NetEase Cloud Music API (Katalog lengkap internasional & Asia, 320kbps MP3/FLAC terbuka)
+async function fetchNeteaseFullTrack(query, debugLog) {
+  try {
+    const searchUrl = `https://music.163.com/api/search/get/web?s=${encodeURIComponent(query)}&type=1&offset=0&total=true&limit=5`;
+    const sRes = await fetch(searchUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://music.163.com/"
+      },
+      signal: AbortSignal.timeout(4000)
+    });
 
-      const sJson = await sRes.json();
-      const items = sJson?.data?.items || sJson?.items || sJson?.tracks || [];
-      const top = items[0];
-      if (!top?.id) {
-        debugLog.push(`${host} no track id`);
-        continue;
-      }
-
-      const tRes = await fetch(
-        `${host}/track/?id=${top.id}&quality=LOSSLESS`,
-        { headers: BROWSER_HEADERS, signal: AbortSignal.timeout(4500) }
-      );
-      if (!tRes.ok) {
-        debugLog.push(`${host} track HTTP ${tRes.status}`);
-        continue;
-      }
-
-      const tJson = await tRes.json();
-      const directUrl =
-        tJson?.data?.OriginalTrackUrl ||
-        tJson?.OriginalTrackUrl ||
-        tJson?.data?.url ||
-        tJson?.url;
-
-      if (directUrl && directUrl.startsWith("http")) {
-        return {
-          url: directUrl,
-          format: "flac",
-          mimeType: "audio/flac",
-          audioQuality: "Hi-Res Lossless",
-          name: "FLAC Lossless",
-          title: `${top.title || query}`
-        };
-      }
-      debugLog.push(`${host} no direct URL`);
-    } catch (e) {
-      debugLog.push(`${host} err: ${e.cause?.code || e.message}`);
+    if (!sRes.ok) {
+      debugLog.push(`NetEase search HTTP ${sRes.status}`);
+      return null;
     }
+
+    const sData = await sRes.json();
+    const songs = sData?.result?.songs || [];
+    const topSong = songs[0];
+
+    if (!topSong?.id) {
+      debugLog.push("NetEase: no song found");
+      return null;
+    }
+
+    // Cek ketersediaan direct stream URL (320kbps MP3)
+    const playerUrl = `https://music.163.com/api/song/enhance/player/url?ids=[${topSong.id}]&br=320000`;
+    const pRes = await fetch(playerUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://music.163.com/"
+      },
+      signal: AbortSignal.timeout(4000)
+    });
+
+    const pData = await pRes.json();
+    const audioUrl = pData?.data?.[0]?.url;
+
+    if (audioUrl && audioUrl.startsWith("http")) {
+      // Pastikan memakai HTTPS
+      const secureUrl = audioUrl.replace(/^http:\/\//i, "https://");
+      return {
+        url: secureUrl,
+        format: "mp3",
+        mimeType: "audio/mpeg",
+        audioQuality: "High Quality 320kbps",
+        name: "OrionStars 320kbps",
+        title: `${topSong.name || query}`
+      };
+    }
+
+    debugLog.push(`NetEase: track ${topSong.id} VIP/no direct url`);
+  } catch (e) {
+    debugLog.push(`NetEase err: ${e.message}`);
   }
   return null;
 }
 
-// Pencari full-track lengkap (semua lagu Indonesia & Barat) via InnerTube Android Client
-async function fetchInnerTubeAudio(query, debugLog) {
+// 2. SoundCloud Public API v2 (Full-length tracks, CDN terbuka tanpa IP-lock)
+async function fetchSoundCloudFullTrack(query, debugLog) {
   try {
-    const searchRes = await fetch(
-      "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          context: {
-            client: {
-              clientName: "WEB",
-              clientVersion: "2.20241126.01.00"
-            }
-          },
-          query: `${query} official audio`
-        }),
-        signal: AbortSignal.timeout(4000)
+    // Ambil client_id dinamis dari halaman publik SoundCloud
+    const scHome = await fetch("https://soundcloud.com", {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(4000)
+    });
+    const html = await scHome.text();
+    const scriptMatches = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)];
+    let clientId = "";
+
+    for (const m of scriptMatches.slice(-3)) {
+      const jsRes = await fetch(m[1], { signal: AbortSignal.timeout(3000) });
+      const jsText = await jsRes.text();
+      const idMatch = jsText.match(/client_id:"([a-zA-Z0-9]{32})"/);
+      if (idMatch) {
+        clientId = idMatch[1];
+        break;
       }
-    );
+    }
 
-    const searchData = await searchRes.json();
-    const rawText = JSON.stringify(searchData);
-    const match = rawText.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
-    const videoId = match?.[1];
-
-    if (!videoId) {
-      debugLog.push("InnerTube: videoId not found");
+    if (!clientId) {
+      debugLog.push("SoundCloud: client_id not found");
       return null;
     }
 
-    // Ambil direct audio stream pakai client ANDROID_VR / IOS (tidak dikunci IP seperti WEB)
-    const playerRes = await fetch(
-      "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
-        },
-        body: JSON.stringify({
-          context: {
-            client: {
-              clientName: "IOS",
-              clientVersion: "19.29.1",
-              deviceModel: "iPhone16,2",
-              osVersion: "17.5.1.21F90"
-            }
-          },
-          videoId
-        }),
-        signal: AbortSignal.timeout(4500)
-      }
+    const searchRes = await fetch(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=5`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    const searchData = await searchRes.json();
+    const track = (searchData?.collection || []).find(
+      (t) => t.media?.transcodings?.some((tr) => tr.format?.protocol === "progressive")
     );
 
-    const playerData = await playerRes.json();
-    const formats = playerData?.streamingData?.adaptiveFormats || [];
-    const audioOnly = formats
-      .filter((f) => f.mimeType && f.mimeType.startsWith("audio/mp4") && f.url)
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-
-    if (audioOnly[0]?.url) {
-      return {
-        url: audioOnly[0].url,
-        format: "m4a",
-        mimeType: "audio/mp4",
-        audioQuality: "High Quality AAC",
-        name: "OrionStars Full Audio",
-        title: query
-      };
+    if (!track) {
+      debugLog.push("SoundCloud: no progressive stream track");
+      return null;
     }
 
-    debugLog.push(`InnerTube player status: ${playerData?.playabilityStatus?.status || "no url"}`);
+    const progressive = track.media.transcodings.find(
+      (tr) => tr.format?.protocol === "progressive"
+    );
+
+    const streamInfoRes = await fetch(
+      `${progressive.url}?client_id=${clientId}`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    const streamInfo = await streamInfoRes.json();
+
+    if (streamInfo?.url) {
+      return {
+        url: streamInfo.url,
+        format: "mp3",
+        mimeType: "audio/mpeg",
+        audioQuality: "High Quality Audio",
+        name: "OrionStars Stream",
+        title: `${track.title || query}`
+      };
+    }
   } catch (e) {
-    debugLog.push(`InnerTube err: ${e.message}`);
+    debugLog.push(`SoundCloud err: ${e.message}`);
   }
   return null;
 }
@@ -198,16 +178,16 @@ async function getStream(type, id, debug = false) {
     });
   }
 
-  // 2. Monochrome / Tidal Lossless API (dengan browser headers)
+  // 2. NetEase Cloud Music 320kbps Full Track
   if (streams.length === 0) {
-    const lossless = await fetchMonochromeLossless(searchQuery, debugLog);
-    if (lossless) streams.push(lossless);
+    const netease = await fetchNeteaseFullTrack(searchQuery, debugLog);
+    if (netease) streams.push(netease);
   }
 
-  // 3. InnerTube iOS Full-Track AAC (semua lagu lokal & internasional, tanpa IP-lock)
+  // 3. SoundCloud Progressive Full Track CDN
   if (streams.length === 0) {
-    const fullTrack = await fetchInnerTubeAudio(searchQuery, debugLog);
-    if (fullTrack) streams.push(fullTrack);
+    const sc = await fetchSoundCloudFullTrack(searchQuery, debugLog);
+    if (sc) streams.push(sc);
   }
 
   if (debug) {
