@@ -1,12 +1,10 @@
 const customTracks = require("../customTracks.json");
 
-// Gateway Lossless aktif
 const LOSSLESS_GATEWAYS = [
   "https://tracks.monochrome.tf/api",
   "https://dab.yeet.su/api"
 ];
 
-// API Full-Track 320kbps dengan CDN terbuka (tidak mengunci IP & durasi penuh)
 const FULL_AUDIO_APIS = [
   "https://saavn.dev/api",
   "https://jiosaavn-api-privatecvc2.vercel.app"
@@ -54,6 +52,7 @@ async function fetchLosslessStream(query, isrc) {
         return {
           url: streamUrl,
           format: "flac",
+          mimeType: "audio/flac",
           audioQuality: "Hi-Res Lossless",
           name: "FLAC 24-bit • 192kHz",
           title: `${bestMatch.title} - ${bestMatch.performer?.name || bestMatch.artist?.name || ""}`
@@ -81,7 +80,6 @@ async function fetchFullTrackCDN(searchQuery) {
       if (!topSong) continue;
 
       const downloads = topSong.downloadUrl || [];
-      // Ambil kualitas tertinggi (320kbps)
       const bestFile =
         downloads.find((d) => d.quality === "320kbps") ||
         downloads[downloads.length - 1];
@@ -91,8 +89,9 @@ async function fetchFullTrackCDN(searchQuery) {
         return {
           url: audioUrl,
           format: "m4a",
+          mimeType: "audio/mp4",
           audioQuality: "High Quality 320kbps",
-          name: "OrionStars Full Track • 320kbps",
+          name: "OrionStars 320kbps AAC",
           title: `${topSong.name || searchQuery}`
         };
       }
@@ -110,7 +109,6 @@ async function getStream(type, id) {
   let isrc = "";
   let searchQuery = id.replace(/^(dz_|dz:|track_|pm_|os_|qb_)/, "");
 
-  // 1. Ambil metadata judul & artis dari Deezer
   if (id.startsWith("dz_") || id.startsWith("dz:")) {
     const trackId = id.replace(/^dz[_:]/, "");
     try {
@@ -127,25 +125,23 @@ async function getStream(type, id) {
     trackTitle = searchQuery;
   }
 
-  // 2. Prioritas Utama: Koleksi FLAC Pribadi di customTracks.json
   const custom = findCustomTrack(id, trackTitle, artistName);
   if (custom) {
     streams.push({
       name: custom.quality || "FLAC 24-bit • 192kHz",
       title: custom.title || trackTitle || id,
       format: "flac",
+      mimeType: "audio/flac",
       audioQuality: "Hi-Res Lossless",
       url: custom.url
     });
   }
 
-  // 3. Prioritas Kedua: Lossless / Hi-Res Gateway
   const lossless = await fetchLosslessStream(searchQuery, isrc);
   if (lossless && lossless.url) {
     streams.push(lossless);
   }
 
-  // 4. Prioritas Ketiga: Full-Track 320kbps Open CDN (durasi penuh, anti-403)
   if (streams.length === 0) {
     const fullTrack = await fetchFullTrackCDN(searchQuery);
     if (fullTrack && fullTrack.url) {
